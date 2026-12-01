@@ -494,6 +494,128 @@ PYLATE
 
 repair_selinux_hide_late_hooks "$COMMON_KERNEL_FOLDER"
 
+# Some SukiSU tags contain the SELinux Hide call sites and prototypes but lose
+# the policy-snapshot helper implementation block during SUSFS patching. Restore
+# that block from the pristine file in this exact local SukiSU commit; never
+# substitute live-policy APIs for backup_sepolicy operations.
+restore_missing_selinux_hide_policy_helpers() {
+  local root="$1"
+  local hide="$root/drivers/kernelsu/feature/selinux_hide.c"
+  local commit="${KSU_COMMIT_SHA:-}"
+  local upstream
+
+  if [[ ! "$commit" =~ ^[0-9a-fA-F]{40}$ ]]; then
+    commit="$(git -C "$KSU_FOLDER" rev-parse HEAD 2>/dev/null || true)"
+  fi
+  if [[ ! "$commit" =~ ^[0-9a-fA-F]{40}$ ]]; then
+    echo "::error::Cannot identify the exact SukiSU commit for SELinux Hide helper recovery"
+    return 1
+  fi
+  [[ -f "$hide" ]] || { echo "::error::SELinux Hide source missing: $hide"; return 1; }
+
+  upstream="$(mktemp "${RUNNER_TEMP:-/tmp}/sukisu-selinux-hide.XXXXXX.c")"
+  trap 'rm -f "$upstream"' RETURN
+  if ! git -C "$KSU_FOLDER" show "$commit:kernel/feature/selinux_hide.c" > "$upstream"; then
+    echo "::error::Could not recover the original selinux_hide.c from local SukiSU commit $commit"
+    return 1
+  fi
+
+  python3 - "$root" "$hide" "$upstream" <<'PYHELPERS'
+from pathlib import Path
+import re, sys
+root, hide_path, upstream_path = map(Path, sys.argv[1:])
+hide = hide_path.read_text()
+upstream = upstream_path.read_text()
+expected = (
+    "security_context_to_sid_with_policy",
+    "security_context_to_sid_live",
+    "security_sid_to_context_with_policy",
+    "security_compute_av_user_with_policy",
+)
+
+def has_definition(source, name):
+    return bool(re.search(
+        r"(?m)^\s*static\s+(?:int|void)\s+(?:__nocfi\s+)?" +
+        re.escape(name) + r"\s*\([^;{}]*\)\s*\{", source))
+
+present = [name for name in expected if has_definition(hide, name)]
+missing = [name for name in expected if name not in present]
+if not missing:
+    print("All four SELinux Hide policy helper implementations are already present")
+    raise SystemExit(0)
+if present:
+    raise SystemExit("::error::Partial SELinux Hide helper block detected; refusing to append duplicate helpers. Present: " +
+                     ", ".join(present) + "; missing: " + ", ".join(missing))
+
+support_helpers = (
+    "string_to_context_struct", "backup_string_to_context_struct",
+    "context_struct_to_string", "sidtab_entry_to_string", "avd_init",
+    "type_attribute_bounds_av", "constraint_expr_eval", "context_struct_compute_av",
+)
+existing_support = [name for name in support_helpers if has_definition(hide, name)]
+if existing_support:
+    raise SystemExit("::error::SELinux Hide policy helper dependencies already exist without the four entry points; "
+                     "refusing duplicate insertion: " + ", ".join(existing_support))
+
+start = re.search(r"(?m)^static\s+int\s+string_to_context_struct\s*\(", upstream)
+if not start:
+    raise SystemExit("::error::Pinned SukiSU source has no SELinux Hide helper block")
+helper_block = upstream[start.start():]
+missing_upstream = [name for name in expected if not has_definition(helper_block, name)]
+if missing_upstream:
+    raise SystemExit("::error::Pinned SukiSU helper block is incomplete: " + ", ".join(missing_upstream))
+
+# This copied block deliberately evaluates contexts against backup_sepolicy.
+# Verify the paired original-type API exists before adding it to the kernel.
+sepolicy_h = root / "drivers/kernelsu/selinux/sepolicy.h"
+sepolicy_c = root / "drivers/kernelsu/selinux/sepolicy.c"
+if not sepolicy_h.is_file() or not sepolicy_c.is_file():
+    raise SystemExit("::error::SukiSU sepolicy.h/sepolicy.c missing; cannot validate policy snapshot helpers")
+if not re.search(r"\bksu_type_is_original\s*\(", sepolicy_h.read_text()) or not re.search(
+        r"\bksu_type_is_original\s*\([^;]*\)\s*\{", sepolicy_c.read_text(), re.S):
+    raise SystemExit("::error::SukiSU original-type policy API is missing; refusing an incompatible helper transplant")
+
+# The helper implementations depend on these SELinux internal headers. Add only
+# missing include directives from the same source revision.
+needed_headers = (
+    '"selinux/sepolicy.h"', '"ss/policydb.h"', '<security.h>',
+    '<ss/context.h>', '<ss/services.h>', '<ss/mls.h>', '<ss/conditional.h>',
+    '"avc.h"', '"objsec.h"',
+)
+source_includes = upstream.splitlines()
+for header in needed_headers:
+    directive = next((line for line in source_includes
+                      if line.startswith("#include ") and header in line), None)
+    if directive and directive not in hide:
+        lines = hide.splitlines(keepends=True)
+        last_include = max((i for i, line in enumerate(lines) if line.lstrip().startswith("#include ")), default=-1)
+        lines.insert(last_include + 1, directive + "\n")
+        hide = "".join(lines)
+
+# These function pointers are consumed by the copied policy evaluator. Restore
+# their canonical declarations too if an older tag omitted them.
+for name in ("security_dump_masked_av_fn", "context_struct_compute_av_fn"):
+    if not re.search(r"\(\s*\*\s*" + re.escape(name) + r"\s*\)", hide):
+        decl = re.search(r"(?ms)^static\s+void\s+\(\*" + re.escape(name) + r"\).*?=\s*NULL;", upstream)
+        if not decl:
+            raise SystemExit("::error::Pinned SukiSU source has no declaration for " + name)
+        lines = hide.splitlines(keepends=True)
+        last_include = max((i for i, line in enumerate(lines) if line.lstrip().startswith("#include ")), default=-1)
+        lines.insert(last_include + 1, decl.group(0) + "\n")
+        hide = "".join(lines)
+
+hide = hide.rstrip() + "\n\n" + helper_block.rstrip() + "\n"
+for name in expected:
+    if not has_definition(hide, name):
+        raise SystemExit("::error::Failed to restore SELinux Hide helper: " + name)
+hide_path.write_text(hide)
+print("Restored missing SELinux Hide policy-snapshot helper implementations from the pristine SukiSU source")
+print("  " + ", ".join(expected))
+PYHELPERS
+}
+
+restore_missing_selinux_hide_policy_helpers "$COMMON_KERNEL_FOLDER"
+
 COMMON_HIDE="$COMMON_KERNEL_FOLDER/drivers/kernelsu/feature/selinux_hide.c"
 COMMON_LSM="$COMMON_KERNEL_FOLDER/drivers/kernelsu/hook/lsm_hook.c"
 COMMON_SEPOLICY_H="$COMMON_KERNEL_FOLDER/drivers/kernelsu/selinux/sepolicy.h"
