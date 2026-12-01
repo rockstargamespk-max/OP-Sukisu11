@@ -2480,24 +2480,30 @@ runs:
       run: |
         set -euo pipefail
 
-        # The official SukiSU Nova website labels this Telegram post as its
-        # Test Builds / Latest Test Build channel. GitHub Releases are stable;
-        # this workflow intentionally does not fall back to stable or CI APKs.
-        TEST_BUILD_URL="https://t.me/Sukiksu/7114"
-        TEST_BUILD_PAGE="https://t.me/s/Sukiksu/7114"
+        # The official website's Test Builds link opens the Test Build topic
+        # (topic 7114). The supplied permalink is topic 7114 / message 779650.
+        # Telegram's public web preview addresses an individual message by its
+        # message ID, so do not treat the topic ID (7114) as a post ID.
+        # Never fall back to stable releases or the old Manager CI artifact.
+        TEST_BUILD_TOPIC_ID="7114"
+        TEST_BUILD_LATEST_MESSAGE_ID="779650"
+        TEST_BUILD_URL="https://t.me/Sukiksu/${TEST_BUILD_TOPIC_ID}/${TEST_BUILD_LATEST_MESSAGE_ID}"
+        TEST_BUILD_PAGE="https://t.me/s/Sukiksu/${TEST_BUILD_LATEST_MESSAGE_ID}"
         WORK_DIR="$RUNNER_TEMP/sukisu-nova-experimental"
         PAGE_HTML="$WORK_DIR/test-build.html"
         APK_PATH="$WORK_DIR/SukiSU-Nova-Manager-experimental.apk"
         mkdir -p "$WORK_DIR"
 
         echo "Source: official SukiSU Nova website -> Test Builds (Telegram)"
-        echo "Resolving latest experimental Manager APK from ${TEST_BUILD_URL}"
+        echo "Telegram Test Build topic: ${TEST_BUILD_TOPIC_ID}"
+        echo "Resolving experimental Manager APK from latest supplied topic post: ${TEST_BUILD_URL}"
         curl --silent --show-error --fail --location --retry 3 --retry-delay 2 \
           -A "Mozilla/5.0" "$TEST_BUILD_PAGE" --output "$PAGE_HTML"
 
-        # Telegram's public post page exposes the attached document's filename
-        # and download URL. Select APK documents only; never select a stable
-        # GitHub release or the old GitHub Actions Manager artifact.
+        # Telegram's public message preview exposes the attached document's
+        # filename and download URL. Use the message ID from the topic permalink;
+        # the topic ID itself is not a message and has no APK attachment.
+        # Select APK documents only; never select a stable release or old CI APK.
         python3 - "$PAGE_HTML" "$WORK_DIR/experimental-apk-url.txt" "$WORK_DIR/experimental-apk-name.txt" <<'PY'
         import html, re, sys
         from html.parser import HTMLParser
@@ -2542,8 +2548,8 @@ runs:
             label = html.unescape(label.strip())
             if ".apk" in (href + " " + label).lower():
                 candidates.append((urljoin("https://t.me/", href), label or href))
-        # Preserve page order and de-duplicate; the last APK document is the
-        # newest attachment shown by the linked official test-build post.
+        # Preserve page order and de-duplicate. The supplied permalink points
+        # to the current experimental Test Build post; select its APK document.
         unique = []
         seen = set()
         for item in candidates:
@@ -2551,7 +2557,7 @@ runs:
                 unique.append(item)
                 seen.add(item[0])
         if not unique:
-            raise SystemExit("No downloadable APK document was exposed by the official Telegram test-build page")
+            raise SystemExit("No downloadable APK document was exposed by the supplied Telegram Test Build message; verify that the post contains a publicly downloadable APK document")
         url, name = unique[-1]
         open(url_path, "w").write(url)
         open(name_path, "w").write(name)
