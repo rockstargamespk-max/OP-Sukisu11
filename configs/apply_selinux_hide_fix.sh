@@ -439,6 +439,27 @@ boot = root / "drivers/kernelsu/runtime/boot_event.c"
 if not hide.is_file():
     raise SystemExit(f"::error::SELinux Hide source missing: {hide}")
 s = hide.read_text()
+# selinux_hide.c calls both symbol-resolver APIs directly. Their declarations
+# are owned by infra/symbol_resolver.h; include that header instead of adding
+# local prototypes that can drift from the implementation.
+resolver_header = root / "drivers/kernelsu/infra/symbol_resolver.h"
+if not resolver_header.is_file():
+    raise SystemExit(f"::error::KernelSU symbol resolver header missing: {resolver_header}")
+resolver_api = resolver_header.read_text()
+for symbol in ("ksu_resolve_symbol_for_functable_hook", "find_kernel_symbol_exact"):
+    if not re.search(r"\b" + re.escape(symbol) + r"\s*\(", resolver_api):
+        raise SystemExit(f"::error::KernelSU symbol resolver declaration missing: {symbol} in {resolver_header}")
+if not re.search(r'(?m)^\s*#include\s+[<\"](?:infra/)?symbol_resolver\.h[>\"]', s):
+    # Match the include convention already used by drivers/kernelsu/hook/lsm_hook.c.
+    lines = s.splitlines(keepends=True)
+    insert_at = 0
+    for i, line in enumerate(lines):
+        if line.lstrip().startswith("#include "):
+            insert_at = i + 1
+        elif insert_at and line.strip() == "":
+            break
+    lines.insert(insert_at, '#include "infra/symbol_resolver.h"\n')
+    s = ''.join(lines)
 # The current SUSFS patch replaces the old status-open fops hook with the
 # fake-status-page/static-key implementation. Remove stale declaration/call
 # only when the hook has no function body in this source.
