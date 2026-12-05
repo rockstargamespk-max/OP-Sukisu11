@@ -703,46 +703,6 @@ PYHELPERS
 
 restore_missing_selinux_hide_policy_helpers "$COMMON_KERNEL_FOLDER"
 
-# KCFI/LTO may place a local alias in the SELinux LSM hook list. Match the
-# resolved symbol range, not only its exact kallsyms start address.
-repair_lsm_hook_lto_alias_match() {
-  local source="$1"
-  [[ -f "$source" ]] || { echo "::error::Missing LSM hook implementation: $source"; return 1; }
-  python3 - "$source" <<'PYLSM'
-from pathlib import Path
-import sys
-p = Path(sys.argv[1])
-s = p.read_text()
-helper = """static bool ksu_lsm_hook_target_match(void *current, void *target)
-{
-    unsigned long start = (unsigned long)target;
-    unsigned long candidate = (unsigned long)current;
-    unsigned long size = 0;
-
-    if (current == target)
-        return true;
-    if (!target || !current || !kallsyms_lookup_size_offset(start, &size, NULL) || !size)
-        return false;
-    return candidate >= start && candidate - start < size;
-}
-"""
-if 'ksu_lsm_hook_target_match(void *current, void *target)' not in s:
-    anchor = 'static int ksu_lsm_hook_patch_slot(void **slot, void *value)\n'
-    if anchor not in s:
-        raise SystemExit('::error::Unknown lsm_hook.c layout; refusing unsafe patch')
-    s = s.replace(anchor, helper + '\n' + anchor, 1)
-# Only target-selection comparisons are rewritten; replacement checks stay exact.
-s = s.replace('if (current_origin != target) {', 'if (!ksu_lsm_hook_target_match(current_origin, target)) {')
-s = s.replace('if (current_origin == target) {', 'if (ksu_lsm_hook_target_match(current_origin, target)) {')
-if 'ksu_lsm_hook_target_match(current_origin, target)' not in s:
-    raise SystemExit('::error::No target-selection comparison found; refusing silent no-op')
-p.write_text(s)
-print('Patched LSM hook target matching for KCFI/LTO aliases')
-PYLSM
-}
-
-repair_lsm_hook_lto_alias_match "$COMMON_KERNEL_FOLDER/drivers/kernelsu/hook/lsm_hook.c"
-
 COMMON_HIDE="$COMMON_KERNEL_FOLDER/drivers/kernelsu/feature/selinux_hide.c"
 COMMON_LSM="$COMMON_KERNEL_FOLDER/drivers/kernelsu/hook/lsm_hook.c"
 COMMON_SEPOLICY_H="$COMMON_KERNEL_FOLDER/drivers/kernelsu/selinux/sepolicy.h"
