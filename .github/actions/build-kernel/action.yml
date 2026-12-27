@@ -954,7 +954,7 @@ runs:
         echo "Downloading SukiSU setup script..."
         if ! curl --fail --location --proto '=https' --tlsv1.2 -LSs \
           --retry 5 --retry-delay 5 --retry-all-errors \
-          "https://git.zako.shirkneko.top:20004/shirkneko/SukiSU/raw/branch/main/kernel/setup.sh" \
+          "https://git.nya.shirkneko.top:20003/shirkneko/SukiSU/raw/branch/main/kernel/setup.sh" \
           -o "$SUKISU_SETUP_SCRIPT"; then
           echo "::error::Failed to download SukiSU setup.sh after retries"
           exit 1
@@ -1002,7 +1002,7 @@ runs:
 
         KSU_REMOTE="$(git remote get-url origin 2>/dev/null || true)"
         case "$KSU_REMOTE" in
-          *git.zako.shirkneko.top:20004/shirkneko/SukiSU*|*git.zako.shirkneko.top:20004/shirkneko/SukiSU*) ;;
+          *git.nya.shirkneko.top:20003/shirkneko/SukiSU*|*git.nya.shirkneko.top:20003/shirkneko/SukiSU*) ;;
           *)
             echo "::error::Unexpected SukiSU source remote: ${KSU_REMOTE:-missing}. Refusing to calculate a version from another repository."
             exit 1
@@ -2037,7 +2037,7 @@ runs:
           elif [ -n "${KSU_COMMIT_SHA:-}" ] && [ "$KSU_COMMIT_SHA" != "unknown" ]; then
             mkdir -p "$(dirname "$KERNEL_RUNNER_SRC")"
             curl --fail --location --silent --show-error --retry 3 --retry-delay 2 \
-              "https://git.zako.shirkneko.top:20004/shirkneko/SukiSU/raw/commit/$KSU_COMMIT_SHA/kernel/preinit/runner/runner.c" \
+              "https://git.nya.shirkneko.top:20003/shirkneko/SukiSU/raw/commit/$KSU_COMMIT_SHA/kernel/preinit/runner/runner.c" \
               -o "$KERNEL_RUNNER_SRC"
           else
             echo "::error::Cannot restore runner.c: SukiSU source and commit are unavailable."
@@ -2791,7 +2791,7 @@ runs:
           echo "| **SukiSU Nova Version** | ${KSUVER:-unknown} |"
           
           if [ "$KSU_SHA" != "unknown" ]; then
-            echo "| **SukiSU Nova Commit** | [\`${KSU_SHA:0:8}\`](https://git.zako.shirkneko.top:20004/shirkneko/SukiSU/commit/$KSU_SHA) |"
+            echo "| **SukiSU Nova Commit** | [\`${KSU_SHA:0:8}\`](https://git.nya.shirkneko.top:20003/shirkneko/SukiSU/commit/$KSU_SHA) |"
           else
             echo "| **SukiSU Nova Commit** | unknown |"
           fi
