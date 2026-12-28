@@ -1447,8 +1447,33 @@ resolve_sukisu_selinux_hide_reject() {
   if ! patch --batch --dry-run --fuzz=3 --forward -p0 < "$normalized_rej"; then
     rm -f "$normalized_rej"
     echo "::error::Could not safely apply normalized SUSFS SELinux Hide hunks."
-    echo "The fetched SukiSU source does not match the rejected hunk; preserving the reject."
+    echo "The fetched SukiSU source has different SELinux Hide code; preserving the reject."
+    echo "===== FETCHED SOURCE: lifecycle / enable / disable symbols ====="
+    python3 - "$target" <<'PYSELINUXDIAG'
+from pathlib import Path
+import re, sys
+p = Path(sys.argv[1])
+lines = p.read_text(errors="replace").splitlines()
+patterns = re.compile(r"ksu_selinux_hide_enable|ksu_selinux_hide_disable|ksu_selinux_hide_handle_|selinux_hide_init_setxattr|selinux_write_op|find_kernel_symbol_exact|SEL_CONTEXT|sel_open_handle_status|fake_status")
+hits = [i for i, line in enumerate(lines) if patterns.search(line)]
+if not hits:
+    print("No known SELinux Hide symbols found.")
+else:
+    spans = []
+    for i in hits:
+        a, b = max(0, i-8), min(len(lines), i+12)
+        if spans and a <= spans[-1][1]:
+            spans[-1] = (spans[-1][0], max(spans[-1][1], b))
+        else:
+            spans.append((a, b))
+    for a, b in spans:
+        print(f"--- {p}:{a+1}-{b} ---")
+        for n in range(a, b):
+            print(f"{n+1}: {lines[n]}")
+PYSELINUXDIAG
+    echo "===== ORIGINAL REJECT (preserved) ====="
     cat "$rej"
+    echo "===== END SELINUX HIDE DIAGNOSTICS ====="
     exit 1
   fi
 
