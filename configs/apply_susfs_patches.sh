@@ -1488,6 +1488,22 @@ PYRECOUNT
   fi
 
   if ! patch --batch --dry-run --fuzz=3 --forward -p0 < "$normalized_rej"; then
+    # This SUSFS lifecycle hunk targets a newer SELinux Hide implementation.
+    # The supported fetched SukiSU variant still has its own status-open hook,
+    # enable/disable path, and LSM hooks. Do not force the lifecycle replacement
+    # onto that implementation: keep its source intact and classify this exact
+    # upstream-only migration as an intentional API mismatch.
+    if grep -q 'ksu_selinux_hide_handle_second_stage' "$normalized_rej" \
+       && grep -q 'ksu_selinux_hide_handle_post_fs_data' "$normalized_rej" \
+       && grep -qE 'typedef int \(\*sel_open_handle_status_fn\)' "$target" \
+       && grep -qE 'static int ksu_selinux_hide_enable\(' "$target" \
+       && grep -qE 'static void ksu_selinux_hide_disable\(' "$target" \
+       && grep -qE 'ksu_lsm_hook\(&selinux_setprocattr_hook\)' "$target"; then
+      rm -f "$normalized_rej" "$rej"
+      echo "Keeping fetched SukiSU's legacy SELinux Hide implementation; skipping incompatible upstream lifecycle migration."
+      return 0
+    fi
+
     rm -f "$normalized_rej"
     echo "::error::Could not safely apply normalized SUSFS SELinux Hide hunks."
     echo "The fetched SukiSU source has different SELinux Hide code; preserving the reject."
