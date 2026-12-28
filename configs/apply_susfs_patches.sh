@@ -1425,15 +1425,58 @@ resolve_sukisu_selinux_hide_reject() {
   # patch(1) writes reject files with the path exactly as recorded in the
   # original patch (kernel/feature/selinux_hide.c).  Do not strip that path:
   # this script is already running from $KSU_FOLDER, so -p0 is required.
-  # Some patch versions also emit a malformed new-file range such as
-  #   @@ -71,144 +-363,32 @@
-  # Normalize only that specific invalid '+-N' token to '+N'.  No hunk
-  # contents or context are rewritten.
+  # Some patch versions emit malformed new-file ranges (for example
+  # "@@ -71,144 +-363,32 @@"). Normalize the sign typo and recompute
+  # old/new hunk line counts from the actual diff body. This changes only
+  # hunk metadata; source lines and patch context remain untouched.
   local normalized_rej
   normalized_rej="$(mktemp)"
-  if ! sed -E 's/ \+-([0-9]+(,[0-9]+)?) @@/ +\1 @@/' "$rej" > "$normalized_rej"; then
+  if ! python3 - "$rej" "$normalized_rej" <<'PYRECOUNT'
+from pathlib import Path
+import re, sys
+
+src = Path(sys.argv[1]).read_text(errors="surrogateescape").splitlines(keepends=True)
+out = []
+i = 0
+header = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(-?\d+)(?:,(\d+))? @@(.*)$")
+while i < len(src):
+    line = src[i]
+    m = header.match(line.rstrip("\r\n"))
+    if not m:
+        out.append(line)
+        i += 1
+        continue
+    old_start, _, new_start, _, suffix = m.groups()
+    if new_start.startswith("-"):
+        new_start = new_start[1:]
+    i += 1
+    body = []
+    old_count = new_count = 0
+    while i < len(src):
+        item = src[i]
+        if item.startswith("@@ ") or item.startswith("--- ") or item.startswith("+++ "):
+            break
+        if item.startswith(" ") or item.startswith("-") or item.startswith("+"):
+            if item.startswith(" ") or item.startswith("-"):
+                old_count += 1
+            if item.startswith(" ") or item.startswith("+"):
+                new_count += 1
+            body.append(item)
+            i += 1
+            continue
+        if item.startswith("\\ No newline at end of file"):
+            body.append(item)
+            i += 1
+            continue
+        # Preserve trailing metadata, but don't absorb unrelated text.
+        break
+    out.append(f"@@ -{old_start},{old_count} +{new_start},{new_count} @@{suffix}\n")
+    out.extend(body)
+Path(sys.argv[2]).write_text("".join(out), errors="surrogateescape")
+PYRECOUNT
+  then
     rm -f "$normalized_rej"
-    echo "::error::Could not normalize SELinux Hide reject header: $rej"
+    echo "::error::Could not normalize SELinux Hide reject hunk metadata: $rej"
     exit 1
   fi
 
