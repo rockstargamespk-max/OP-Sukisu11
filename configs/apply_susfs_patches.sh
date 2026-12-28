@@ -1403,6 +1403,58 @@ resolve_sukisu_setuid_api_reject() {
 
 resolve_sukisu_setuid_api_reject
 
+# The SUSFS enable patch is sometimes generated against a newer SukiSU
+# selinux_hide.c than the fetched commit.  Earlier versions silently deleted
+# this reject, leaving the new init code without its declarations and symbol
+# resolver support (selinux_hide_init_setxattr, selinux_write_op,
+# SEL_CONTEXT, and the *_fn callbacks).  Retry the rejected hunks against the
+# fetched SukiSU source with bounded fuzz; never discard this reject silently.
+resolve_sukisu_selinux_hide_reject() {
+  local rej="kernel/feature/selinux_hide.c.rej"
+  local target="kernel/feature/selinux_hide.c"
+
+  [ -f "$rej" ] || return 0
+  [ -f "$target" ] || {
+    echo "::error::SELinux Hide reject exists but source is missing: $target"
+    cat "$rej"
+    exit 1
+  }
+
+  echo "Reconciling rejected SUSFS SELinux Hide hunks in $target"
+  if ! patch --dry-run --fuzz=3 --forward -p1 < "$rej"; then
+    echo "::error::Could not safely apply rejected SUSFS SELinux Hide hunks."
+    echo "The fetched SukiSU source and SUSFS patch are incompatible; refusing to delete the reject."
+    cat "$rej"
+    exit 1
+  fi
+
+  patch --fuzz=3 --forward -p1 < "$rej"
+  rm -f "$rej"
+
+  # Verify that the rejected init/API hunk was actually restored.  These are
+  # the exact declarations referenced by the reported OP13R compile failure.
+  python3 - "$target" <<'PYSELINUXREJ'
+from pathlib import Path
+import re, sys
+p = Path(sys.argv[1])
+s = p.read_text()
+checks = {
+    "selinux_hide_init_setxattr declaration/definition":
+        r"(?m)^\s*(?:static\s+)?(?:int|void)\s+selinux_hide_init_setxattr\s*\(",
+    "selinux_write_op declaration":
+        r"(?m)^\s*(?:extern\s+)?[^;\n]*\bselinux_write_op\b",
+    "SEL_CONTEXT definition":
+        r"\bSEL_CONTEXT\b",
+    "find_kernel_symbol_exact declaration/use":
+        r"\bfind_kernel_symbol_exact\s*\(",
+}
+missing = [name for name, pattern in checks.items() if not re.search(pattern, s)]
+if missing:
+    raise SystemExit("::error::SELinux Hide reject applied but expected API pieces remain missing: " + ", ".join(missing))
+print("Verified rejected SELinux Hide init/API declarations were restored")
+PYSELINUXREJ
+}
+
 resolve_susfs_policy_and_priority_rejects() {
   python3 - <<'PYFIX'
 from pathlib import Path
@@ -1457,6 +1509,7 @@ PYFIX
 }
 
 resolve_susfs_policy_and_priority_rejects
+resolve_sukisu_selinux_hide_reject
 
 if [ -n "$(find . -name '*.rej' -print -quit)" ]; then
   echo "KernelSU patch produced reject files:"
