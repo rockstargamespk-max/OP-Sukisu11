@@ -1421,37 +1421,69 @@ resolve_sukisu_selinux_hide_reject() {
   }
 
   echo "Reconciling rejected SUSFS SELinux Hide hunks in $target"
-  if ! patch --dry-run --fuzz=3 --forward -p1 < "$rej"; then
-    echo "::error::Could not safely apply rejected SUSFS SELinux Hide hunks."
-    echo "The fetched SukiSU source and SUSFS patch are incompatible; refusing to delete the reject."
+
+  # patch(1) writes reject files with the path exactly as recorded in the
+  # original patch (kernel/feature/selinux_hide.c).  Do not strip that path:
+  # this script is already running from $KSU_FOLDER, so -p0 is required.
+  # Some patch versions also emit a malformed new-file range such as
+  #   @@ -71,144 +-363,32 @@
+  # Normalize only that specific invalid '+-N' token to '+N'.  No hunk
+  # contents or context are rewritten.
+  local normalized_rej
+  normalized_rej="$(mktemp)"
+  if ! sed -E 's/ \+-([0-9]+(,[0-9]+)?) @@/ +\1 @@/' "$rej" > "$normalized_rej"; then
+    rm -f "$normalized_rej"
+    echo "::error::Could not normalize SELinux Hide reject header: $rej"
+    exit 1
+  fi
+
+  if ! grep -qE '^@@ -[0-9]+(,[0-9]+)? +\+[0-9]+(,[0-9]+)? @@' "$normalized_rej"; then
+    rm -f "$normalized_rej"
+    echo "::error::SELinux Hide reject has no valid unified-diff hunk after header normalization."
     cat "$rej"
     exit 1
   fi
 
-  patch --fuzz=3 --forward -p1 < "$rej"
-  rm -f "$rej"
+  if ! patch --batch --dry-run --fuzz=3 --forward -p0 < "$normalized_rej"; then
+    rm -f "$normalized_rej"
+    echo "::error::Could not safely apply normalized SUSFS SELinux Hide hunks."
+    echo "The fetched SukiSU source does not match the rejected hunk; preserving the reject."
+    cat "$rej"
+    exit 1
+  fi
 
-  # Verify that the rejected init/API hunk was actually restored.  These are
-  # the exact declarations referenced by the reported OP13R compile failure.
+  if ! patch --batch --fuzz=3 --forward -p0 < "$normalized_rej"; then
+    rm -f "$normalized_rej"
+    echo "::error::SELinux Hide reject passed dry-run but failed during application."
+    exit 1
+  fi
+  rm -f "$normalized_rej" "$rej"
+
+  # Verify the intended replacement: the stale symbol-resolver/write-op
+  # implementation is gone, and the newer second-stage/post-fs-data handlers
+  # from the accepted SUSFS hunk are present.
   python3 - "$target" <<'PYSELINUXREJ'
 from pathlib import Path
 import re, sys
 p = Path(sys.argv[1])
 s = p.read_text()
-checks = {
-    "selinux_hide_init_setxattr declaration/definition":
-        r"(?m)^\s*(?:static\s+)?(?:int|void)\s+selinux_hide_init_setxattr\s*\(",
-    "selinux_write_op declaration":
-        r"(?m)^\s*(?:extern\s+)?[^;\n]*\bselinux_write_op\b",
-    "SEL_CONTEXT definition":
-        r"\bSEL_CONTEXT\b",
-    "find_kernel_symbol_exact declaration/use":
-        r"\bfind_kernel_symbol_exact\s*\(",
+required = {
+    "second-stage lifecycle handler": r"\bksu_selinux_hide_handle_second_stage\s*\(",
+    "post-fs-data lifecycle handler": r"\bksu_selinux_hide_handle_post_fs_data\s*\(",
 }
-missing = [name for name, pattern in checks.items() if not re.search(pattern, s)]
+missing = [name for name, pattern in required.items() if not re.search(pattern, s)]
 if missing:
-    raise SystemExit("::error::SELinux Hide reject applied but expected API pieces remain missing: " + ", ".join(missing))
-print("Verified rejected SELinux Hide init/API declarations were restored")
+    raise SystemExit("::error::SELinux Hide replacement handlers are missing: " + ", ".join(missing))
+stale = [name for name, pattern in {
+    "selinux_hide_init_setxattr": r"\bselinux_hide_init_setxattr\s*\(",
+    "selinux_write_op": r"\bselinux_write_op\b",
+    "find_kernel_symbol_exact": r"\bfind_kernel_symbol_exact\s*\(",
+    "SEL_CONTEXT": r"\bSEL_CONTEXT\b",
+    "SELinux status-open hook": r"\bhook_selinux_status_open\s*\(",
+}.items() if re.search(pattern, s)]
+if stale:
+    raise SystemExit("::error::Old incompatible SELinux Hide implementation remains after reject application: " + ", ".join(stale))
+print("Verified SELinux Hide was migrated to the lifecycle-handler implementation")
 PYSELINUXREJ
 }
 
