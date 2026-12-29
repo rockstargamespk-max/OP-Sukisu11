@@ -449,6 +449,20 @@ legacy = any(token in s for token in (
 if not legacy:
     print("SELinux Hide enable path already uses the fetched SukiSU API; no migration needed")
     raise SystemExit(0)
+# This fetched SukiSU layout has a complete, self-contained legacy lifecycle:
+# the enable/disable functions, feature handler, and both LSM hooks are present.
+# Do not replace its enable body with a success-only stub; that would make the
+# Manager toggle report success without installing the SELinux Hide hooks.
+legacy_lifecycle = (
+    re.search(r'(?m)^[ \t]*static[ \t]+int[ \t]+ksu_selinux_hide_enable[ \t]*\([^;{}]*\)\s*\{', s)
+    and re.search(r'(?m)^[ \t]*static[ \t]+void[ \t]+ksu_selinux_hide_disable[ \t]*\([^;{}]*\)\s*\{', s)
+    and re.search(r'ksu_lsm_hook\(&selinux_setprocattr_hook\)', s)
+    and re.search(r'ksu_lsm_hook\(&selinux_inode_setxattr_hook\)', s)
+    and re.search(r'\.set_handler[ \t]*=[ \t]*selinux_hide_feature_set', s)
+)
+if legacy_lifecycle:
+    print("Fetched SukiSU SELinux Hide has a complete legacy lifecycle; preserving its enable/disable and LSM hook implementation")
+    raise SystemExit(0)
 required = (
     ("fake-status static key", r"DEFINE_STATIC_KEY_FALSE\s*\(\s*fake_status_initialize_key\s*\)"),
     ("initialize_fake_status()", r"\binitialize_fake_status\s*\("),
@@ -461,7 +475,7 @@ if missing:
 
 def find_function(text, name):
     # Locate a C function definition and return its complete [start, end) span.
-    pat = re.compile(r'(?m)^[ \t]*(?:static[ \t]+)?(?:int|void)[ \t]+' + re.escape(name) + r'[ \t]*\([^;{}]*\)[ \t]*\{')
+    pat = re.compile(r'(?m)^[ \t]*(?:static[ \t]+)?(?:int|void)[ \t]+' + re.escape(name) + r'[ \t]*\([^;{}]*\)\s*\{')
     m = pat.search(text)
     if not m:
         return None
