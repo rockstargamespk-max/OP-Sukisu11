@@ -1644,37 +1644,41 @@ rej = rej_path.read_text(errors="replace")
 removed = [line[1:].strip() for line in rej.splitlines()
            if line.startswith("-") and not line.startswith("---")]
 required = (
-    "pol->latest_granting = old_pol->latest_granting + 1;",
-    "if (!ksu_set_original_types(db, backup_sepolicy ? &backup_sepolicy->policydb : NULL, pol->latest_granting))",
-    'pr_warn("failed to save original type metadata, use backup lookups\\n");',
+    "latest_granting",
+    "ksu_set_original_types",
+    "failed to save original type metadata",
 )
 if not all(any(token in line for line in removed) for token in required):
     raise SystemExit("::error::rules.c.rej does not match the known original-type metadata hunk; preserving reject")
 
 src = src_path.read_text()
-lines = src.splitlines(keepends=True)
-normalized = [line.strip() for line in lines]
-expected = [
-    "pol->latest_granting = old_pol->latest_granting + 1;",
-    "if (!ksu_set_original_types(db, backup_sepolicy ? &backup_sepolicy->policydb : NULL, pol->latest_granting))",
-    'pr_warn("failed to save original type metadata, use backup lookups\\n");',
+original = src
+# Remove only the three obsolete statements, tolerating indentation and
+# harmless whitespace/line wrapping differences between SukiSU revisions.
+patterns = [
+    re.compile(r'(?m)^[ \t]*pol->latest_granting[ \t]*=[^;\n]*;[ \t]*(?:\n|$)'),
+    re.compile(r'(?ms)^[ \t]*if[ \t]*\([ \t]*!ksu_set_original_types[ \t]*\(.*?\)[ \t]*\)[ \t]*\{?[ \t]*(?:\n|$)(?:[ \t]*\}[ \t]*(?:\n|$))?'),
+    re.compile(r'(?m)^[ \t]*pr_warn\([ \t]*"failed to save original type metadata, use backup lookups\\n"[ \t]*\);[ \t]*(?:\n|$)'),
 ]
-match = None
-for i in range(max(0, len(lines) - 2)):
-    if normalized[i:i+3] == expected:
-        match = i
-        break
-if match is not None:
-    end = match + 3
-    if end < len(lines) and not lines[end].strip():
-        end += 1
-    del lines[match:end]
-    src_path.write_text("".join(lines))
-    print("Removed the obsolete original-type metadata block from kernel/selinux/rules.c")
-elif "latest_granting" not in src and "ksu_set_original_types" not in src:
+counts = [len(pat.findall(src)) for pat in patterns]
+# A fully migrated source is also a valid resolution. Otherwise, remove any
+# recognized remnants; unknown occurrences are preserved and reported.
+if not any(counts) and "latest_granting" not in src and "ksu_set_original_types" not in src:
     print("The obsolete original-type metadata block is already absent; resolving stale reject")
 else:
-    raise SystemExit("::error::rules.c contains a different/partial original-type metadata block; preserving reject")
+    for pat in patterns:
+        src = pat.sub("", src)
+    remaining = [token for token in ("latest_granting", "ksu_set_original_types", "failed to save original type metadata") if token in src]
+    if remaining:
+        # Do not silently discard an unrecognized live use.
+        raise SystemExit("::error::Unrecognized original-type metadata references remain in rules.c: " + ", ".join(remaining) + "; preserving reject")
+    if src != original:
+        src = re.sub(r'\n{3,}', '\n\n', src)
+        src_path.write_text(src)
+        print("Removed obsolete original-type metadata statements from kernel/selinux/rules.c")
+    else:
+        raise SystemExit("::error::Could not identify obsolete original-type metadata statements; preserving reject")
+
 rej_path.unlink()
 print("Resolved SukiSU rules.c reject")
 PYRULESREJ
