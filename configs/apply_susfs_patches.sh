@@ -1624,6 +1624,63 @@ if pkg_rej.exists():
 PYFIX
 }
 
+resolve_sukisu_rules_original_types_reject() {
+  local rej="kernel/selinux/rules.c.rej"
+  local target="kernel/selinux/rules.c"
+
+  [ -f "$rej" ] || return 0
+  [ -f "$target" ] || {
+    echo "::error::SukiSU rules.c reject exists but source is missing: $target"
+    cat "$rej"
+    exit 1
+  }
+
+  python3 - "$rej" "$target" <<'PYRULESREJ'
+from pathlib import Path
+import re, sys
+
+rej_path, src_path = map(Path, sys.argv[1:])
+rej = rej_path.read_text(errors="replace")
+removed = [line[1:].strip() for line in rej.splitlines()
+           if line.startswith("-") and not line.startswith("---")]
+required = (
+    "pol->latest_granting = old_pol->latest_granting + 1;",
+    "if (!ksu_set_original_types(db, backup_sepolicy ? &backup_sepolicy->policydb : NULL, pol->latest_granting))",
+    'pr_warn("failed to save original type metadata, use backup lookups\\n");',
+)
+if not all(any(token in line for line in removed) for token in required):
+    raise SystemExit("::error::rules.c.rej does not match the known original-type metadata hunk; preserving reject")
+
+src = src_path.read_text()
+lines = src.splitlines(keepends=True)
+normalized = [line.strip() for line in lines]
+expected = [
+    "pol->latest_granting = old_pol->latest_granting + 1;",
+    "if (!ksu_set_original_types(db, backup_sepolicy ? &backup_sepolicy->policydb : NULL, pol->latest_granting))",
+    'pr_warn("failed to save original type metadata, use backup lookups\\n");',
+]
+match = None
+for i in range(max(0, len(lines) - 2)):
+    if normalized[i:i+3] == expected:
+        match = i
+        break
+if match is not None:
+    end = match + 3
+    if end < len(lines) and not lines[end].strip():
+        end += 1
+    del lines[match:end]
+    src_path.write_text("".join(lines))
+    print("Removed the obsolete original-type metadata block from kernel/selinux/rules.c")
+elif "latest_granting" not in src and "ksu_set_original_types" not in src:
+    print("The obsolete original-type metadata block is already absent; resolving stale reject")
+else:
+    raise SystemExit("::error::rules.c contains a different/partial original-type metadata block; preserving reject")
+rej_path.unlink()
+print("Resolved SukiSU rules.c reject")
+PYRULESREJ
+}
+
+resolve_sukisu_rules_original_types_reject
 resolve_susfs_policy_and_priority_rejects
 resolve_sukisu_selinux_hide_reject
 
