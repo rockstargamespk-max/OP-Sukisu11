@@ -592,6 +592,96 @@ PYMIGRATE
 
 repair_legacy_selinux_hide_enable "$COMMON_KERNEL_FOLDER"
 
+repair_selinux_hide_missing_api() {
+  local root="$1"
+  python3 - "$root" <<'PYAPI'
+from pathlib import Path
+import re, os, sys
+root = Path(sys.argv[1])
+hide = root / "drivers/kernelsu/feature/selinux_hide.c"
+if not hide.is_file():
+    raise SystemExit(f"::error::SELinux Hide source missing: {hide}")
+s = hide.read_text()
+base = root / "drivers/kernelsu"
+
+# The resolver implementation is present in current SukiSU trees, but this
+# legacy SELinux Hide file can be restored without its public header include.
+required = ("ksu_resolve_symbol_for_functable_hook", "find_kernel_symbol_exact")
+headers = [p for p in base.rglob("*.h") if p.is_file()]
+for name in required:
+    if re.search(r'\b' + name + r'\s*\(', s):
+        declaration = None
+        for header in headers:
+            try: content = header.read_text(errors="replace")
+            except OSError: continue
+            if re.search(r'\b' + name + r'\s*\(', content):
+                declaration = header
+                break
+        if declaration:
+            rel = os.path.relpath(declaration, hide.parent)
+            include = f'#include "{rel}"'
+            if include not in s:
+                s = s.replace('#include', '#include', 1)
+                first = re.search(r'(?m)^#include[^\n]*\n', s)
+                if first:
+                    s = s[:first.end()] + include + '\n' + s[first.end():]
+                else:
+                    s = include + '\n' + s
+        else:
+            # Verify the implementation exists before declaring it. These
+            # are pointer-returning resolver APIs in SukiSU's infra layer.
+            sources = list(base.rglob("*.c"))
+            if not any(re.search(r'\b' + name + r'\s*\(', q.read_text(errors="replace")) for q in sources):
+                raise SystemExit(f"::error::SukiSU resolver implementation {name}() is missing; refusing to add a declaration without a definition")
+            prototype = None
+            for source in sources:
+                content = source.read_text(errors="replace")
+                match = re.search(r'(?m)^([A-Za-z_][\w\s\*]*?)\b' + name + r'\s*\(([^;{}]*)\)\s*\{', content)
+                if match:
+                    prototype = match.group(1).strip() + ' ' + name + '(' + match.group(2).strip() + ');'
+                    break
+            if not prototype:
+                raise SystemExit(f"::error::Cannot recover the exact prototype for {name}() from its implementation")
+            if not re.search(r'(?m)^[^;{}]*\b' + name + r'\s*\([^;{}]*\)\s*;', s):
+                first = re.search(r'(?m)^#include[^\n]*\n', s)
+                if first:
+                    s = s[:first.end()] + prototype + '\n' + s[first.end():]
+                else:
+                    s = prototype + '\n' + s
+
+# SUSFS removes the original global late-load flag from init.c on some
+# revisions while the restored SukiSU SELinux Hide file still consumes it.
+if re.search(r'\bksu_late_loaded\b', s):
+    init_candidates = [q for q in base.rglob("*.c") if q.name in ("init.c", "ksu.c") and "kernelsu_init" in q.read_text(errors="replace")]
+    if not init_candidates:
+        raise SystemExit("::error::Cannot restore ksu_late_loaded: SukiSU core initialization source was not found")
+    init = init_candidates[0]
+    core = init.read_text()
+    if not re.search(r'(?m)^\s*bool\s+ksu_late_loaded\s*;', core):
+        anchor = re.search(r'(?m)^\s*struct cred \*ksu_cred\s*;\s*$', core)
+        if anchor:
+            core = core[:anchor.end()] + '\nbool ksu_late_loaded;' + core[anchor.end():]
+        else:
+            raise SystemExit(f"::error::Cannot locate ksu_cred global in {init} to restore ksu_late_loaded")
+    if not re.search(r'ksu_late_loaded\s*=\s*\(current->pid\s*!=\s*1\)', core):
+        m = re.search(r'(?m)^int\s+__init\s+kernelsu_init\s*\([^)]*\)\s*\{', core)
+        if not m:
+            raise SystemExit(f"::error::Cannot locate kernelsu_init() in {init}")
+        assignment = '\n#ifdef MODULE\n\tksu_late_loaded = (current->pid != 1);\n#else\n\tksu_late_loaded = false;\n#endif\n'
+        core = core[:m.end()] + assignment + core[m.end():]
+    init.write_text(core)
+    if not re.search(r'(?m)^\s*extern\s+bool\s+ksu_late_loaded\s*;', s):
+        first = re.search(r'(?m)^#include[^\n]*\n', s)
+        decl = 'extern bool ksu_late_loaded;\n'
+        s = s[:first.end()] + decl + s[first.end():] if first else decl + s
+
+hide.write_text(s)
+print("Repaired SELinux Hide resolver declarations and restored the SukiSU late-load flag")
+PYAPI
+}
+
+repair_selinux_hide_missing_api "$COMMON_KERNEL_FOLDER"
+
 repair_selinux_hide_late_hooks() {
   local root="$1"
   python3 - "$root" <<'PYLATE'
