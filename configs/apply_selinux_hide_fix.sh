@@ -496,7 +496,40 @@ def find_function(text, name):
 
 span = find_function(s, 'ksu_selinux_hide_enable')
 if not span:
-    raise SystemExit(f"::error::Could not locate ksu_selinux_hide_enable() in {p}")
+    # The kernel source is fetched by the workflow, not present in the user's
+    # repository checkout. Emit the relevant fetched-source structure directly
+    # into the Actions log so the mismatch can be fixed without a local source upload.
+    print(f"SELinux Hide source SHA256: {__import__('hashlib').sha256(s.encode()).hexdigest()}")
+    print(f"SELinux Hide source: {p}")
+    lines = s.splitlines()
+    patterns = re.compile(
+        r'ksu_selinux_hide|selinux_hide.*(enable|disable|init)|'
+        r'fake_status|initialize_fake_status|backup_sepolicy|'
+        r'selinux_hide_init_setxattr|selinux_write_op|find_kernel_symbol_exact|'
+        r'security_dump_masked_av_fn|context_struct_compute_av_fn|'
+        r'cap_capable_fn|audit_log_n_untrustedstring_fn|'
+        r'security_validate_transition_fn|context_write|SEL_CONTEXT'
+    )
+    hits = [i for i, line in enumerate(lines) if patterns.search(line)]
+    if hits:
+        shown = set()
+        print("===== FETCHED SELINUX HIDE SOURCE: RELEVANT LINES =====")
+        for i in hits:
+            for j in range(max(0, i - 3), min(len(lines), i + 5)):
+                if j not in shown:
+                    print(f"{j + 1:5}: {lines[j]}")
+                    shown.add(j)
+            print("-----")
+        print("===== END FETCHED SELINUX HIDE SOURCE =====")
+    else:
+        print("No known SELinux Hide API markers found; first 180 source lines follow:")
+        for i, line in enumerate(lines[:180], 1):
+            print(f"{i:5}: {line}")
+    raise SystemExit(
+        "::error::Fetched SukiSU SELinux Hide layout does not contain "
+        "ksu_selinux_hide_enable(). No source was stubbed or rewritten. "
+        "Use the source excerpt above to select the correct lifecycle function."
+    )
 start, end, signature = span
 replacement = signature + '''{
     pr_info("selinux_hide: init selinux hide\\n");
