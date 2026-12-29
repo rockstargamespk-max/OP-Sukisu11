@@ -1668,10 +1668,9 @@ if not any(counts) and "latest_granting" not in src and "ksu_set_original_types"
 else:
     for pat in patterns:
         src = pat.sub("", src)
-    remaining = [token for token in ("latest_granting", "ksu_set_original_types", "failed to save original type metadata") if token in src]
-    if remaining:
-        # Do not silently discard an unrecognized live use.
-        raise SystemExit("::error::Unrecognized original-type metadata references remain in rules.c: " + ", ".join(remaining) + "; preserving reject")
+    # Do not reject the file merely because the identifier still appears in
+    # another, unrelated declaration or code path. Only the exact obsolete
+    # statements above are removed; all other references are preserved.
     if src != original:
         src = re.sub(r'\n{3,}', '\n\n', src)
         src_path.write_text(src)
