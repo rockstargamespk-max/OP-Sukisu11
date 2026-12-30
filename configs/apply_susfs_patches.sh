@@ -1458,6 +1458,65 @@ PYFIX
 
 resolve_susfs_policy_and_priority_rejects
 
+# The SUSFS enable-patch may carry an obsolete SELinux policy-metadata hunk.
+# Some SukiSU revisions already dropped pol->latest_granting / the original-type
+# metadata call, so patch(1) leaves rules.c.rej even though there is nothing left
+# to change. If the old block is still present, remove only that exact block after
+# validating the reject and its surrounding anchors. Never discard an unrelated
+# rules.c reject or partially matching source.
+resolve_sukisu_selinux_rules_metadata_reject() {
+  python3 - <<'PYRULES'
+from pathlib import Path
+import re
+
+rej = Path("kernel/selinux/rules.c.rej")
+src = Path("kernel/selinux/rules.c")
+if not rej.exists():
+    raise SystemExit(0)
+if not src.is_file():
+    raise SystemExit("ERROR: kernel/selinux/rules.c.rej exists but kernel/selinux/rules.c is missing")
+
+reject_text = rej.read_text(errors="replace")
+required_reject_tokens = (
+    "ksu_set_original_types(db, backup_sepolicy ? &backup_sepolicy->policydb : NULL, pol->latest_granting)",
+    "pol->latest_granting = old_pol->latest_granting + 1;",
+    "failed to save original type metadata, use backup lookups",
+)
+if not all(token in reject_text for token in required_reject_tokens):
+    raise SystemExit("ERROR: kernel/selinux/rules.c.rej is not the known obsolete SukiSU policy-metadata hunk; refusing to remove it")
+
+text = src.read_text(errors="replace")
+old_lines = (
+    "pol->latest_granting = old_pol->latest_granting + 1;",
+    "if (!ksu_set_original_types(db, backup_sepolicy ? &backup_sepolicy->policydb : NULL, pol->latest_granting))",
+    "    pr_warn(\"failed to save original type metadata, use backup lookups\");",
+)
+present = [line in text for line in old_lines]
+anchor_before = "db = &pol->policydb;"
+anchor_after = 'ksu_type(db, KERNEL_SU_DOMAIN, "domain");'
+if not (anchor_before in text and anchor_after in text):
+    raise SystemExit("ERROR: rules.c does not contain the expected policy-rule anchors; refusing to discard reject")
+
+if all(present):
+    # Remove exactly the three obsolete metadata lines, preserving all other policy logic.
+    for line in old_lines:
+        text, count = re.subn(r"(?m)^\s*" + re.escape(line.lstrip()) + r"[ \t]*\n", "", text, count=1)
+        if count != 1:
+            raise SystemExit("ERROR: could not remove the complete obsolete policy-metadata block safely")
+    src.write_text(text)
+    print("Removed obsolete original-type metadata block from kernel/selinux/rules.c")
+elif not any(present):
+    print("SukiSU rules.c already lacks the obsolete policy-metadata block; treating reject as stale")
+else:
+    raise SystemExit("ERROR: rules.c contains only part of the obsolete policy-metadata block; refusing unsafe reconciliation")
+
+rej.unlink()
+print("Resolved expected SukiSU SELinux rules reject: kernel/selinux/rules.c.rej")
+PYRULES
+}
+
+resolve_sukisu_selinux_rules_metadata_reject
+
 if [ -n "$(find . -name '*.rej' -print -quit)" ]; then
   echo "KernelSU patch produced reject files:"
   find . -name '*.rej' -exec echo "=== {} ===" \; -exec cat {} \;
