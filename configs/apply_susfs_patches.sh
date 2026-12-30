@@ -1486,29 +1486,39 @@ if not all(token in reject_text for token in required_reject_tokens):
     raise SystemExit("ERROR: kernel/selinux/rules.c.rej is not the known obsolete SukiSU policy-metadata hunk; refusing to remove it")
 
 text = src.read_text(errors="replace")
-old_lines = (
-    "pol->latest_granting = old_pol->latest_granting + 1;",
-    "if (!ksu_set_original_types(db, backup_sepolicy ? &backup_sepolicy->policydb : NULL, pol->latest_granting))",
-    "    pr_warn(\"failed to save original type metadata, use backup lookups\");",
-)
-present = [line in text for line in old_lines]
 anchor_before = "db = &pol->policydb;"
 anchor_after = 'ksu_type(db, KERNEL_SU_DOMAIN, "domain");'
 if not (anchor_before in text and anchor_after in text):
     raise SystemExit("ERROR: rules.c does not contain the expected policy-rule anchors; refusing to discard reject")
 
-if all(present):
-    # Remove exactly the three obsolete metadata lines, preserving all other policy logic.
-    for line in old_lines:
-        text, count = re.subn(r"(?m)^\s*" + re.escape(line.lstrip()) + r"[ \t]*\n", "", text, count=1)
-        if count != 1:
-            raise SystemExit("ERROR: could not remove the complete obsolete policy-metadata block safely")
+# The patch hunk removes three obsolete statements. A previous partial patch may
+# already have removed one or two of them, so reconcile each exact statement
+# independently. Restrict the edit to the apply_kernelsu_rules() body and preserve
+# every other line and policy rule.
+func = re.search(r"(?ms)^\s*(?:static\s+)?void\s+apply_kernelsu_rules\s*\([^)]*\)\s*\{(.*?)^\}", text)
+if not func:
+    raise SystemExit("ERROR: cannot isolate apply_kernelsu_rules() in rules.c; refusing unsafe reconciliation")
+body = func.group(1)
+if anchor_before not in body or anchor_after not in body or body.index(anchor_before) > body.index(anchor_after):
+    raise SystemExit("ERROR: expected policy-rule anchors are not ordered inside apply_kernelsu_rules(); refusing unsafe reconciliation")
+
+patterns = (
+    r"(?m)^[ \t]*pol->latest_granting\s*=\s*old_pol->latest_granting\s*\+\s*1;[ \t]*\n",
+    r"(?m)^[ \t]*if\s*\(\s*!ksu_set_original_types\s*\(\s*db\s*,\s*backup_sepolicy\s*\?\s*&backup_sepolicy->policydb\s*:\s*NULL\s*,\s*pol->latest_granting\s*\)\s*\)[ \t]*\n",
+    r'(?m)^[ \t]*pr_warn\s*\(\s*"failed to save original type metadata, use backup lookups"\s*\);[ \t]*\n',
+)
+updated_body = body
+removed = 0
+for pattern in patterns:
+    updated_body, count = re.subn(pattern, "", updated_body, count=1)
+    removed += count
+
+if removed:
+    text = text[:func.start(1)] + updated_body + text[func.end(1):]
     src.write_text(text)
-    print("Removed obsolete original-type metadata block from kernel/selinux/rules.c")
-elif not any(present):
-    print("SukiSU rules.c already lacks the obsolete policy-metadata block; treating reject as stale")
+    print(f"Removed {removed} remaining obsolete policy-metadata statement(s) from apply_kernelsu_rules()")
 else:
-    raise SystemExit("ERROR: rules.c contains only part of the obsolete policy-metadata block; refusing unsafe reconciliation")
+    print("SukiSU rules.c already lacks the obsolete policy-metadata statements; treating reject as stale")
 
 rej.unlink()
 print("Resolved expected SukiSU SELinux rules reject: kernel/selinux/rules.c.rej")
