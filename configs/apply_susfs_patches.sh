@@ -1458,6 +1458,75 @@ PYFIX
 
 resolve_susfs_policy_and_priority_rejects
 
+# The SUSFS enable-patch may carry an obsolete SELinux policy-metadata hunk.
+# Some SukiSU revisions already dropped pol->latest_granting / the original-type
+# metadata call, so patch(1) leaves rules.c.rej even though there is nothing left
+# to change. If the old block is still present, remove only that exact block after
+# validating the reject and its surrounding anchors. Never discard an unrelated
+# rules.c reject or partially matching source.
+resolve_sukisu_selinux_rules_metadata_reject() {
+  python3 - <<'PYRULES'
+from pathlib import Path
+import re
+
+rej = Path("kernel/selinux/rules.c.rej")
+src = Path("kernel/selinux/rules.c")
+if not rej.exists():
+    raise SystemExit(0)
+if not src.is_file():
+    raise SystemExit("ERROR: kernel/selinux/rules.c.rej exists but kernel/selinux/rules.c is missing")
+
+reject_text = rej.read_text(errors="replace")
+required_reject_tokens = (
+    "ksu_set_original_types(db, backup_sepolicy ? &backup_sepolicy->policydb : NULL, pol->latest_granting)",
+    "pol->latest_granting = old_pol->latest_granting + 1;",
+    "failed to save original type metadata, use backup lookups",
+)
+if not all(token in reject_text for token in required_reject_tokens):
+    raise SystemExit("ERROR: kernel/selinux/rules.c.rej is not the known obsolete SukiSU policy-metadata hunk; refusing to remove it")
+
+text = src.read_text(errors="replace")
+anchor_before = "db = &pol->policydb;"
+anchor_after = 'ksu_type(db, KERNEL_SU_DOMAIN, "domain");'
+if not (anchor_before in text and anchor_after in text):
+    raise SystemExit("ERROR: rules.c does not contain the expected policy-rule anchors; refusing to discard reject")
+
+# The patch hunk removes three obsolete statements. A previous partial patch may
+# already have removed one or two of them, so reconcile each exact statement
+# independently. Restrict the edit to the apply_kernelsu_rules() body and preserve
+# every other line and policy rule.
+func = re.search(r"(?ms)^\s*(?:static\s+)?void\s+apply_kernelsu_rules\s*\([^)]*\)\s*\{(.*?)^\}", text)
+if not func:
+    raise SystemExit("ERROR: cannot isolate apply_kernelsu_rules() in rules.c; refusing unsafe reconciliation")
+body = func.group(1)
+if anchor_before not in body or anchor_after not in body or body.index(anchor_before) > body.index(anchor_after):
+    raise SystemExit("ERROR: expected policy-rule anchors are not ordered inside apply_kernelsu_rules(); refusing unsafe reconciliation")
+
+patterns = (
+    r"(?m)^[ \t]*pol->latest_granting\s*=\s*old_pol->latest_granting\s*\+\s*1;[ \t]*\n",
+    r"(?m)^[ \t]*if\s*\(\s*!ksu_set_original_types\s*\(\s*db\s*,\s*backup_sepolicy\s*\?\s*&backup_sepolicy->policydb\s*:\s*NULL\s*,\s*pol->latest_granting\s*\)\s*\)[ \t]*\n",
+    r'(?m)^[ \t]*pr_warn\s*\(\s*"failed to save original type metadata, use backup lookups"\s*\);[ \t]*\n',
+)
+updated_body = body
+removed = 0
+for pattern in patterns:
+    updated_body, count = re.subn(pattern, "", updated_body, count=1)
+    removed += count
+
+if removed:
+    text = text[:func.start(1)] + updated_body + text[func.end(1):]
+    src.write_text(text)
+    print(f"Removed {removed} remaining obsolete policy-metadata statement(s) from apply_kernelsu_rules()")
+else:
+    print("SukiSU rules.c already lacks the obsolete policy-metadata statements; treating reject as stale")
+
+rej.unlink()
+print("Resolved expected SukiSU SELinux rules reject: kernel/selinux/rules.c.rej")
+PYRULES
+}
+
+resolve_sukisu_selinux_rules_metadata_reject
+
 if [ -n "$(find . -name '*.rej' -print -quit)" ]; then
   echo "KernelSU patch produced reject files:"
   find . -name '*.rej' -exec echo "=== {} ===" \; -exec cat {} \;
@@ -2549,6 +2618,62 @@ import sys
 common = Path(sys.argv[1])
 ksu_root = Path(sys.argv[2])
 ksu_build = common / "drivers/kernelsu"
+
+# setuid_hook.c calls these task-marker APIs. Some SukiSU source snapshots
+# contain their implementation (normally hook/tp_marker.c) but omit that
+# translation unit from the built-in kernelsu composite object. Discover the
+# real definitions in the build tree and link their object(s); never create
+# stubs or remove the calls, because that would disable task tracking.
+task_marker_symbols = ("ksu_mark_task", "ksu_unmark_current")
+
+def has_function_definition(text, symbol):
+    pattern = re.compile(
+        r"(?m)^[ \t]*(?:static[ \t]+)?[\w\s*]+?\b" +
+        re.escape(symbol) + r"[ \t]*\([^;{}]*\)[ \t\n]*\{"
+    )
+    return pattern.search(text) is not None
+
+if ksu_build.is_dir():
+    kbuild = next((p for p in (ksu_build / "Kbuild", ksu_build / "Makefile") if p.is_file()), None)
+    if kbuild is None:
+        raise SystemExit("ERROR: drivers/kernelsu has no Kbuild/Makefile; cannot link SukiSU task-marker implementation")
+
+    definitions = {symbol: [] for symbol in task_marker_symbols}
+    for source in ksu_build.rglob("*.c"):
+        try:
+            source_text = source.read_text(errors="ignore")
+        except OSError:
+            continue
+        for symbol in task_marker_symbols:
+            if has_function_definition(source_text, symbol):
+                definitions[symbol].append(source)
+
+    missing = [symbol for symbol, files in definitions.items() if not files]
+    if missing:
+        raise SystemExit(
+            "ERROR: SukiSU task-marker implementation missing from built-in source tree: " +
+            ", ".join(missing) +
+            ". Refusing to remove setuid task tracking or generate unsafe stubs."
+        )
+
+    object_files = sorted({
+        source.relative_to(ksu_build).with_suffix(".o").as_posix()
+        for files in definitions.values() for source in files
+    })
+    kbtext = kbuild.read_text(errors="ignore")
+    changed = False
+    for obj in object_files:
+        linked = re.search(
+            r"(?m)^\s*kernelsu-(?:y|objs)\s*\+?=.*(?<![\w./-])" +
+            re.escape(obj) + r"(?![\w./-])",
+            kbtext,
+        )
+        if not linked:
+            kbtext = kbtext.rstrip() + "\nkernelsu-y += " + obj + "\n"
+            changed = True
+    if changed:
+        kbuild.write_text(kbtext)
+    print("Verified SukiSU task-marker implementations and linked: " + ", ".join(object_files))
 
 # These are jump-label keys referenced by SUSFS-patched core kernel files.
 # Put their single definitions in fs/stat.c (a built kernel object), not in a
