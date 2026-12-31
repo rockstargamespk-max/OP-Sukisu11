@@ -439,28 +439,6 @@ boot = root / "drivers/kernelsu/runtime/boot_event.c"
 if not hide.is_file():
     raise SystemExit(f"::error::SELinux Hide source missing: {hide}")
 s = hide.read_text()
-
-# SELinux Hide uses SukiSU's shared symbol resolver. Older compatibility
-# revisions did not include its header in this translation unit, leaving the
-# resolver calls as implicit declarations under Clang.
-resolver_header = root / "drivers/kernelsu/infra/symbol_resolver.h"
-if not resolver_header.is_file():
-    raise SystemExit(f"::error::SukiSU symbol resolver header missing: {resolver_header}")
-resolver_include = '#include "infra/symbol_resolver.h"'
-if resolver_include not in s:
-    include_match = re.search(r'(?m)^#include [<"][^>"]+[>"]\s*$', s)
-    if not include_match:
-        raise SystemExit(f"::error::Cannot locate include section in {hide}")
-    s = s[:include_match.end()] + "\n" + resolver_include + s[include_match.end():]
-
-# SUSFS built-in builds remove the LKM-only ksu_late_loaded declaration.
-# SELinux Hide must use the built-in path too: remove any stale local
-# declaration/assignment and replace remaining reads with the constant false.
-s = re.sub(r'(?m)^[ \t]*(?:static[ \t]+)?bool[ \t]+ksu_late_loaded[ \t]*;[ \t]*\n?', '', s)
-s = re.sub(r'(?m)^[ \t]*ksu_late_loaded[ \t]*=[^;]*;[ \t]*\n?', '', s)
-s = re.sub(r'!\s*ksu_late_loaded\b', '1', s)
-s = re.sub(r'\bksu_late_loaded\b', '0', s)
-
 # The current SUSFS patch replaces the old status-open fops hook with the
 # fake-status-page/static-key implementation. Remove stale declaration/call
 # only when the hook has no function body in this source.
