@@ -425,6 +425,69 @@ PYLINK
 
 patch_lsm_hook "$KSU_FOLDER/kernel/hook/lsm_hook.c"
 patch_lsm_hook "$COMMON_KERNEL_FOLDER/drivers/kernelsu/hook/lsm_hook.c"
+
+# SUSFS 10_enable_susfs_for_ksu.patch is generated against upstream KernelSU
+# and can partially rewrite/reject hunks in SukiSU's SELinux Hide engine. A
+# successful build can therefore retain the Manager feature handler while
+# losing the actual SELinux write/setprocattr/status interception. Restore the
+# complete SELinux Hide implementation from the exact SukiSU commit before
+# applying the narrow cross-file exports required by SUSFS selinuxfs.c.
+restore_pristine_selinux_hide_implementation() {
+  local target="$1"
+  local commit="${KSU_COMMIT_SHA:-}"
+  local pristine
+
+  if [[ ! "$commit" =~ ^[0-9a-fA-F]{40}$ ]]; then
+    commit="$(git -C "$KSU_FOLDER" rev-parse HEAD 2>/dev/null || true)"
+  fi
+  if [[ ! "$commit" =~ ^[0-9a-fA-F]{40}$ ]]; then
+    echo "::error::Cannot identify the exact SukiSU commit for SELinux Hide restoration"
+    return 1
+  fi
+
+  pristine="$(mktemp "${RUNNER_TEMP:-/tmp}/sukisu-selinux-hide-pristine.XXXXXX.c")"
+  if ! git -C "$KSU_FOLDER" show "$commit:kernel/feature/selinux_hide.c" > "$pristine"; then
+    rm -f "$pristine"
+    echo "::error::Cannot restore SELinux Hide from SukiSU commit $commit"
+    return 1
+  fi
+
+  python3 - "$pristine" <<'PYCHECK'
+from pathlib import Path
+import re, sys
+source = Path(sys.argv[1]).read_text()
+required = (
+    "my_write_context", "my_write_access", "my_setprocattr",
+    "ksu_selinux_hide_enable", "selinux_hide_feature_set",
+    "my_sel_open_handle_status", "hook_selinux_status_open",
+    "ksu_selinux_hide_init",
+)
+for name in required:
+    if not re.search(r"\b" + re.escape(name) + r"\s*\(", source):
+        raise SystemExit(f"::error::Pristine SukiSU SELinux Hide source is missing {name}")
+for name in ("my_write_context", "my_write_access", "my_setprocattr",
+             "ksu_selinux_hide_enable", "selinux_hide_feature_set",
+             "my_sel_open_handle_status", "hook_selinux_status_open",
+             "ksu_selinux_hide_init"):
+    if not re.search(r"(?m)^\s*(?:static\s+)?(?:int|void|ssize_t)\s+(?:__[a-zA-Z0-9_]+\s+)*" +
+                     re.escape(name) + r"\s*\([^;{}]*\)\s*\{", source):
+        raise SystemExit(f"::error::Pristine SukiSU SELinux Hide implementation lacks function body: {name}")
+if "ksu_lsm_hook(&selinux_setprocattr_hook)" not in source:
+    raise SystemExit("::error::Pristine SELinux Hide source lacks the setprocattr LSM interception")
+if "ksu_lsm_hook(&selinux_inode_setxattr_hook)" not in source:
+    raise SystemExit("::error::Pristine SELinux Hide source lacks the inode_setxattr LSM interception")
+if "ksu_patch_text(context_write" not in source or "ksu_patch_text(access_write" not in source:
+    raise SystemExit("::error::Pristine SELinux Hide source lacks SELinux context/access write interception")
+if "ksu_register_feature_handler(&selinux_hide_handler)" not in source:
+    raise SystemExit("::error::Pristine SELinux Hide source lacks Manager feature registration")
+PYCHECK
+
+  cat "$pristine" > "$target"
+  rm -f "$pristine"
+  echo "Restored complete SELinux Hide engine from SukiSU commit ${commit:0:12}"
+}
+
+restore_pristine_selinux_hide_implementation "$COMMON_KERNEL_FOLDER/drivers/kernelsu/feature/selinux_hide.c"
 repair_missing_policy_context_helper "$COMMON_KERNEL_FOLDER"
 repair_selinux_hide_linkage "$COMMON_KERNEL_FOLDER"
 repair_selinux_hide_late_hooks() {
@@ -439,28 +502,35 @@ boot = root / "drivers/kernelsu/runtime/boot_event.c"
 if not hide.is_file():
     raise SystemExit(f"::error::SELinux Hide source missing: {hide}")
 s = hide.read_text()
-
-# SELinux Hide uses SukiSU's shared symbol resolver. Older compatibility
-# revisions did not include its header in this translation unit, leaving the
-# resolver calls as implicit declarations under Clang.
-resolver_header = root / "drivers/kernelsu/infra/symbol_resolver.h"
-if not resolver_header.is_file():
-    raise SystemExit(f"::error::SukiSU symbol resolver header missing: {resolver_header}")
-resolver_include = '#include "infra/symbol_resolver.h"'
-if resolver_include not in s:
-    include_match = re.search(r'(?m)^#include [<"][^>"]+[>"]\s*$', s)
-    if not include_match:
-        raise SystemExit(f"::error::Cannot locate include section in {hide}")
-    s = s[:include_match.end()] + "\n" + resolver_include + s[include_match.end():]
-
-# SUSFS built-in builds remove the LKM-only ksu_late_loaded declaration.
-# SELinux Hide must use the built-in path too: remove any stale local
-# declaration/assignment and replace remaining reads with the constant false.
+# This is a built-in SukiSU kernel, not an LKM. Older compatibility patches
+# left ksu_late_loaded references in selinux_hide.c; keeping them can select
+# the wrong initialization path even though the kernel links. Remove the
+# obsolete state and make the built-in branch explicit.
 s = re.sub(r'(?m)^[ \t]*(?:static[ \t]+)?bool[ \t]+ksu_late_loaded[ \t]*;[ \t]*\n?', '', s)
 s = re.sub(r'(?m)^[ \t]*ksu_late_loaded[ \t]*=[^;]*;[ \t]*\n?', '', s)
 s = re.sub(r'!\s*ksu_late_loaded\b', '1', s)
 s = re.sub(r'\bksu_late_loaded\b', '0', s)
-
+# selinux_hide.c calls both symbol-resolver APIs directly. Their declarations
+# are owned by infra/symbol_resolver.h; include that header instead of adding
+# local prototypes that can drift from the implementation.
+resolver_header = root / "drivers/kernelsu/infra/symbol_resolver.h"
+if not resolver_header.is_file():
+    raise SystemExit(f"::error::KernelSU symbol resolver header missing: {resolver_header}")
+resolver_api = resolver_header.read_text()
+for symbol in ("ksu_resolve_symbol_for_functable_hook", "find_kernel_symbol_exact"):
+    if not re.search(r"\b" + re.escape(symbol) + r"\s*\(", resolver_api):
+        raise SystemExit(f"::error::KernelSU symbol resolver declaration missing: {symbol} in {resolver_header}")
+if not re.search(r'(?m)^\s*#include\s+[<\"](?:infra/)?symbol_resolver\.h[>\"]', s):
+    # Match the include convention already used by drivers/kernelsu/hook/lsm_hook.c.
+    lines = s.splitlines(keepends=True)
+    insert_at = 0
+    for i, line in enumerate(lines):
+        if line.lstrip().startswith("#include "):
+            insert_at = i + 1
+        elif insert_at and line.strip() == "":
+            break
+    lines.insert(insert_at, '#include "infra/symbol_resolver.h"\n')
+    s = ''.join(lines)
 # The current SUSFS patch replaces the old status-open fops hook with the
 # fake-status-page/static-key implementation. Remove stale declaration/call
 # only when the hook has no function body in this source.
@@ -495,6 +565,128 @@ PYLATE
 
 repair_selinux_hide_late_hooks "$COMMON_KERNEL_FOLDER"
 
+# Some SukiSU tags contain the SELinux Hide call sites and prototypes but lose
+# the policy-snapshot helper implementation block during SUSFS patching. Restore
+# that block from the pristine file in this exact local SukiSU commit; never
+# substitute live-policy APIs for backup_sepolicy operations.
+restore_missing_selinux_hide_policy_helpers() {
+  local root="$1"
+  local hide="$root/drivers/kernelsu/feature/selinux_hide.c"
+  local commit="${KSU_COMMIT_SHA:-}"
+  local upstream
+
+  if [[ ! "$commit" =~ ^[0-9a-fA-F]{40}$ ]]; then
+    commit="$(git -C "$KSU_FOLDER" rev-parse HEAD 2>/dev/null || true)"
+  fi
+  if [[ ! "$commit" =~ ^[0-9a-fA-F]{40}$ ]]; then
+    echo "::error::Cannot identify the exact SukiSU commit for SELinux Hide helper recovery"
+    return 1
+  fi
+  [[ -f "$hide" ]] || { echo "::error::SELinux Hide source missing: $hide"; return 1; }
+
+  upstream="$(mktemp "${RUNNER_TEMP:-/tmp}/sukisu-selinux-hide.XXXXXX.c")"
+  trap 'rm -f "$upstream"' RETURN
+  if ! git -C "$KSU_FOLDER" show "$commit:kernel/feature/selinux_hide.c" > "$upstream"; then
+    echo "::error::Could not recover the original selinux_hide.c from local SukiSU commit $commit"
+    return 1
+  fi
+
+  python3 - "$root" "$hide" "$upstream" <<'PYHELPERS'
+from pathlib import Path
+import re, sys
+root, hide_path, upstream_path = map(Path, sys.argv[1:])
+hide = hide_path.read_text()
+upstream = upstream_path.read_text()
+expected = (
+    "security_context_to_sid_with_policy",
+    "security_context_to_sid_live",
+    "security_sid_to_context_with_policy",
+    "security_compute_av_user_with_policy",
+)
+
+def has_definition(source, name):
+    return bool(re.search(
+        r"(?m)^\s*static\s+(?:int|void)\s+(?:__nocfi\s+)?" +
+        re.escape(name) + r"\s*\([^;{}]*\)\s*\{", source))
+
+present = [name for name in expected if has_definition(hide, name)]
+missing = [name for name in expected if name not in present]
+if not missing:
+    print("All four SELinux Hide policy helper implementations are already present")
+    raise SystemExit(0)
+if present:
+    raise SystemExit("::error::Partial SELinux Hide helper block detected; refusing to append duplicate helpers. Present: " +
+                     ", ".join(present) + "; missing: " + ", ".join(missing))
+
+support_helpers = (
+    "string_to_context_struct", "backup_string_to_context_struct",
+    "context_struct_to_string", "sidtab_entry_to_string", "avd_init",
+    "type_attribute_bounds_av", "constraint_expr_eval", "context_struct_compute_av",
+)
+existing_support = [name for name in support_helpers if has_definition(hide, name)]
+if existing_support:
+    raise SystemExit("::error::SELinux Hide policy helper dependencies already exist without the four entry points; "
+                     "refusing duplicate insertion: " + ", ".join(existing_support))
+
+start = re.search(r"(?m)^static\s+int\s+string_to_context_struct\s*\(", upstream)
+if not start:
+    raise SystemExit("::error::Pinned SukiSU source has no SELinux Hide helper block")
+helper_block = upstream[start.start():]
+missing_upstream = [name for name in expected if not has_definition(helper_block, name)]
+if missing_upstream:
+    raise SystemExit("::error::Pinned SukiSU helper block is incomplete: " + ", ".join(missing_upstream))
+
+# This copied block deliberately evaluates contexts against backup_sepolicy.
+# Verify the paired original-type API exists before adding it to the kernel.
+sepolicy_h = root / "drivers/kernelsu/selinux/sepolicy.h"
+sepolicy_c = root / "drivers/kernelsu/selinux/sepolicy.c"
+if not sepolicy_h.is_file() or not sepolicy_c.is_file():
+    raise SystemExit("::error::SukiSU sepolicy.h/sepolicy.c missing; cannot validate policy snapshot helpers")
+if not re.search(r"\bksu_type_is_original\s*\(", sepolicy_h.read_text()) or not re.search(
+        r"\bksu_type_is_original\s*\([^;]*\)\s*\{", sepolicy_c.read_text(), re.S):
+    raise SystemExit("::error::SukiSU original-type policy API is missing; refusing an incompatible helper transplant")
+
+# The helper implementations depend on these SELinux internal headers. Add only
+# missing include directives from the same source revision.
+needed_headers = (
+    '"selinux/sepolicy.h"', '"ss/policydb.h"', '<security.h>',
+    '<ss/context.h>', '<ss/services.h>', '<ss/mls.h>', '<ss/conditional.h>',
+    '"avc.h"', '"objsec.h"',
+)
+source_includes = upstream.splitlines()
+for header in needed_headers:
+    directive = next((line for line in source_includes
+                      if line.startswith("#include ") and header in line), None)
+    if directive and directive not in hide:
+        lines = hide.splitlines(keepends=True)
+        last_include = max((i for i, line in enumerate(lines) if line.lstrip().startswith("#include ")), default=-1)
+        lines.insert(last_include + 1, directive + "\n")
+        hide = "".join(lines)
+
+# These function pointers are consumed by the copied policy evaluator. Restore
+# their canonical declarations too if an older tag omitted them.
+for name in ("security_dump_masked_av_fn", "context_struct_compute_av_fn"):
+    if not re.search(r"\(\s*\*\s*" + re.escape(name) + r"\s*\)", hide):
+        decl = re.search(r"(?ms)^static\s+void\s+\(\*" + re.escape(name) + r"\).*?=\s*NULL;", upstream)
+        if not decl:
+            raise SystemExit("::error::Pinned SukiSU source has no declaration for " + name)
+        lines = hide.splitlines(keepends=True)
+        last_include = max((i for i, line in enumerate(lines) if line.lstrip().startswith("#include ")), default=-1)
+        lines.insert(last_include + 1, decl.group(0) + "\n")
+        hide = "".join(lines)
+
+hide = hide.rstrip() + "\n\n" + helper_block.rstrip() + "\n"
+for name in expected:
+    if not has_definition(hide, name):
+        raise SystemExit("::error::Failed to restore SELinux Hide helper: " + name)
+hide_path.write_text(hide)
+print("Restored missing SELinux Hide policy-snapshot helper implementations from the pristine SukiSU source")
+print("  " + ", ".join(expected))
+PYHELPERS
+}
+
+restore_missing_selinux_hide_policy_helpers "$COMMON_KERNEL_FOLDER"
+
 COMMON_HIDE="$COMMON_KERNEL_FOLDER/drivers/kernelsu/feature/selinux_hide.c"
 COMMON_LSM="$COMMON_KERNEL_FOLDER/drivers/kernelsu/hook/lsm_hook.c"
 COMMON_SEPOLICY_H="$COMMON_KERNEL_FOLDER/drivers/kernelsu/selinux/sepolicy.h"
@@ -504,7 +696,46 @@ for f in "$COMMON_HIDE" "$COMMON_LSM" "$COMMON_SEPOLICY_H" "$COMMON_RULES"; do
   [[ -f "$f" ]] || { echo "::error::Missing SukiSU SELinux-hide source: $f"; exit 1; }
 done
 
+# Match the reset_avc_cache() API exposed by this kernel tree. The current
+# SELinux AVC implementation declares reset_avc_cache(void), while older SukiSU
+# rules.c revisions may pass pol->latest_granting and fail with too many args.
+python3 - "$COMMON_RULES" <<'PYAVC'
+from pathlib import Path
+import re, sys
+path = Path(sys.argv[1])
+source = path.read_text()
+pattern = re.compile(r'(?m)^(\s*)reset_avc_cache\(\s*pol->latest_granting\s*\)\s*;')
+source, count = pattern.subn(r'\1reset_avc_cache();', source)
+if count:
+    path.write_text(source)
+    print(f"Fixed {count} obsolete reset_avc_cache() call(s) in {path}")
+elif re.search(r'\breset_avc_cache\(\s*pol->latest_granting\s*\)', source):
+    raise SystemExit(f"::error::Unable to repair reset_avc_cache() call in {path}")
+else:
+    print("reset_avc_cache() call already matches the no-argument API")
+PYAVC
+
 grep -q 'backup_sepolicy' "$COMMON_HIDE"
+python3 - "$COMMON_HIDE" <<'PYFINAL'
+from pathlib import Path
+import re, sys
+source = Path(sys.argv[1]).read_text()
+checks = {
+    "my_write_context body": r"(?m)^\s*static\s+ssize_t\s+my_write_context\s*\([^;{}]*\)\s*\{",
+    "my_write_access body": r"(?m)^\s*static\s+ssize_t\s+my_write_access\s*\([^;{}]*\)\s*\{",
+    "my_setprocattr body": r"(?m)^\s*static\s+int\s+(?:__nocfi\s+)?my_setprocattr\s*\([^;{}]*\)\s*\{",
+    "SELinux setprocattr hook": r"ksu_lsm_hook\(&selinux_setprocattr_hook\)",
+    "SELinux inode_setxattr hook": r"ksu_lsm_hook\(&selinux_inode_setxattr_hook\)",
+    "SELinux context write patch": r"ksu_patch_text\(context_write",
+    "SELinux access write patch": r"ksu_patch_text\(access_write",
+    "SELinux status-page hook": r"ksu_patch_text\(sel_open_handle_status_slot",
+    "Manager feature registration": r"ksu_register_feature_handler\(&selinux_hide_handler\)",
+}
+for label, pattern in checks.items():
+    if not re.search(pattern, source):
+        raise SystemExit(f"::error::SELinux Hide runtime implementation missing: {label}")
+print("SELinux Hide runtime interception validated: context, access, setprocattr, setxattr and fake status")
+PYFINAL
 grep -qE '^[[:space:]]*extern[[:space:]]+struct[[:space:]]+selinux_policy[[:space:]]*\*[[:space:]]*backup_sepolicy[[:space:]]*;' "$COMMON_SEPOLICY_H"
 grep -qE '^[[:space:]]*struct[[:space:]]+selinux_policy[[:space:]]*\*[[:space:]]*backup_sepolicy[[:space:]]*;' "$COMMON_RULES"
 grep -q 'ksu_lsm_hook_target_matches(current_origin, target)' "$COMMON_LSM"
