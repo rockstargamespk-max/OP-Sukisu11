@@ -427,33 +427,41 @@ jobs:
           echo "URL: $DOWNLOAD_URL"
 
           rm -f "$FILENAME" "${FILENAME}.part"*
-          # CodeLinaro/GitLab archive endpoints commonly return a permanent 403
-          # for bulk downloads. Do not spend minutes retrying that response; fetch
-          # the exact pinned revision through Git and stream a deterministic tar.gz.
-          if ! curl -fL --retry 3 --retry-delay 2 --retry-connrefused \
-              --connect-timeout 30 --max-time 900 \
-              -A "Mozilla/5.0" -o "$FILENAME" "$DOWNLOAD_URL"; then
+
+          # CodeLinaro/GitLab may return HTTP 403 for generated archive URLs
+          # even when the repository and pinned commit are accessible. Try the
+          # archive endpoint briefly, then fetch the exact manifest revision
+          # through Git and create an equivalent gzip tarball locally.
+          if ! curl -fL --retry 3 --retry-connrefused --retry-delay 5 \
+              --connect-timeout 30 --max-time 180 \
+              -A "Mozilla/5.0" \
+              -o "$FILENAME" \
+              "$DOWNLOAD_URL"; then
             rm -f "$FILENAME"
-            if [[ "$DOWNLOAD_URL" == *"git.codelinaro.org"* || "$DOWNLOAD_URL" == *"gitlab.com"* ]] && \
-               [[ "$DOWNLOAD_URL" == */-/archive/*/* ]]; then
-              echo "⚠️ Archive endpoint failed; using exact-revision Git fallback..."
+
+            if [[ "$DOWNLOAD_URL" == https://git.codelinaro.org/*/-/archive/* ]]; then
               REPO_URL="${DOWNLOAD_URL%%/-/archive/*}"
-              ARCHIVE_TAIL="${DOWNLOAD_URL#*/-/archive/}"
-              REV="${ARCHIVE_TAIL%%/*}"
-              REV="$(python3 -c 'import sys,urllib.parse;print(urllib.parse.unquote(sys.argv[1]))' "$REV")"
-              TMP_GIT="$(mktemp -d)"
-              cleanup_git_fallback() { rm -rf "$TMP_GIT"; }
-              trap cleanup_git_fallback EXIT
-              git -C "$TMP_GIT" init -q
-              git -C "$TMP_GIT" remote add origin "$REPO_URL"
-              if ! git -C "$TMP_GIT" -c http.version=HTTP/1.1 fetch --depth=1 origin "$REV"; then
-                git -C "$TMP_GIT" -c http.version=HTTP/1.1 fetch origin "$REV"
+              echo "::warning::CodeLinaro archive endpoint failed; fetching exact revision with Git."
+              echo "Repository: $REPO_URL"
+              echo "Revision: ${{ matrix.rev }}"
+
+              GIT_DIR="$(mktemp -d)"
+              cleanup_git_dir() { rm -rf "$GIT_DIR"; }
+              trap cleanup_git_dir EXIT
+
+              git init -q "$GIT_DIR"
+              git -C "$GIT_DIR" remote add origin "$REPO_URL"
+
+              if ! git -C "$GIT_DIR" -c http.version=HTTP/1.1 fetch --depth=1 origin "${{ matrix.rev }}"; then
+                echo "::warning::Shallow fetch by commit ID failed; retrying exact revision without depth limit."
+                git -C "$GIT_DIR" -c http.version=HTTP/1.1 fetch origin "${{ matrix.rev }}"
               fi
-              git -C "$TMP_GIT" archive --format=tar FETCH_HEAD | gzip -n > "$FILENAME"
-              cleanup_git_fallback
+
+              git -C "$GIT_DIR" archive --format=tar FETCH_HEAD | gzip -1 > "$FILENAME"
+              cleanup_git_dir
               trap - EXIT
             else
-              echo "::error::Source download failed and no GitLab fallback applies."
+              echo "::error::Source download failed and no Git fallback is available for this provider."
               exit 1
             fi
           fi
