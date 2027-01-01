@@ -165,7 +165,39 @@ if resolver_count:
 elif 'if (!target && target_name)' not in s:
     raise SystemExit(f'Cannot make LSM symbol resolution optional in {p}')
 
-if 'if (!target) {' not in s or 'first entry of head' not in s:
+# A targetless setprocattr hook must not fail merely because target is NULL.
+# Keep the normal symbol-resolution failure for named hooks only.
+s2, n = re.subn(r'if\s*\(\s*!target\s*\)\s*\{',
+                 'if (target_name && !target) {', s, count=1)
+if n:
+    s = s2
+elif 'if (target_name && !target)' not in s:
+    raise SystemExit(f'Cannot make unresolved-target failure conditional in {p}')
+
+# Restrict targetless matching to the requested hook head and its first
+# registered entry, and require that entry to identify itself as SELinux.
+loop_anchor = re.compile(r'for\s*\(;\s*head\s*<\s*head_end\s*;\s*head\+\+\)\s*\{')
+s2, n = loop_anchor.subn(
+    'for (; head < head_end; head++) {\n'
+    '    if (!target_name && (unsigned long)head != heads_addr + hook->head_offset)\n'
+    '        continue;', s, count=1)
+if n:
+    s = s2
+elif 'if (!target_name && (unsigned long)head != heads_addr + hook->head_offset)' not in s:
+    raise SystemExit(f'Cannot restrict targetless lookup to the requested LSM head in {p}')
+
+match_anchor = re.compile(r'if\s*\(\s*ksu_lsm_hook_target_matches\(current_origin,\s*target\)\s*\)\s*\{')
+s2, n = match_anchor.subn(
+    'if ((!target_name && head->first &&\n'
+    '     entry == hlist_entry(head->first, struct security_hook_list, list) &&\n'
+    '     entry->lsm && !strcmp(entry->lsm, "selinux")) ||\n'
+    '    (target_name && ksu_lsm_hook_target_matches(current_origin, target))) {', s, count=1)
+if n:
+    s = s2
+elif 'entry->lsm && !strcmp(entry->lsm, "selinux")' not in s:
+    raise SystemExit(f'Cannot add verified first-SELinux-entry matching in {p}')
+
+if 'if (!target_name &&' not in s or 'entry->lsm && !strcmp(entry->lsm, "selinux")' not in s:
     raise SystemExit(f'LSM hook has no safe first-entry fallback for targetless hooks in {p}')
 
 p.write_text(s)
@@ -814,7 +846,7 @@ grep -qE '^[[:space:]]*extern[[:space:]]+struct[[:space:]]+selinux_policy[[:spac
 grep -qE '^[[:space:]]*struct[[:space:]]+selinux_policy[[:space:]]*\*[[:space:]]*backup_sepolicy[[:space:]]*;' "$COMMON_RULES"
 grep -q 'ksu_lsm_hook_target_matches(current_origin, target)' "$COMMON_LSM"
 grep -q 'if (!target && target_name)' "$COMMON_LSM"
-grep -q 'first entry of head' "$COMMON_LSM"
+grep -q 'entry->lsm && !strcmp(entry->lsm, "selinux")' "$COMMON_LSM"
 python3 - "$COMMON_HIDE" <<'PYLSMFINAL'
 from pathlib import Path
 import re, sys
