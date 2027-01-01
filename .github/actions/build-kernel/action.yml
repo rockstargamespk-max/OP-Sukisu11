@@ -2525,22 +2525,30 @@ runs:
       run: |
         set -euo pipefail
 
-        # Resolve the manager-ci prerelease directly from the Codeberg release API.
-        # No Telegram scraping, hardcoded APK version, stable-release fallback,
-        # or legacy GitHub Actions artifact is used.
-        REPO_API="https://codeberg.org/api/v1/repos/zako_nya/SukiSU"
-        RELEASE_API="${REPO_API}/releases/tags/manager-ci"
+        # Prefer the requested Codeberg manager-ci release. If its API returns
+        # 404/unavailable, retry against the previously confirmed working SukiSU
+        # repository mirror. Never fall back to stable, Telegram, or hardcoded APKs.
+        CODEBERG_RELEASE_API="https://codeberg.org/api/v1/repos/zako_nya/SukiSU/releases/tags/manager-ci"
+        MIRROR_RELEASE_API="https://git.nya.shirkneko.top:20003/api/v1/repos/shirkneko/SukiSU/releases/tags/manager-ci"
+        RELEASE_API="$CODEBERG_RELEASE_API"
         WORK_DIR="$RUNNER_TEMP/sukisu-nova-experimental"
         API_JSON="$WORK_DIR/manager-ci-release.json"
         APK_PATH="$WORK_DIR/SukiSU-Nova-Manager-experimental.apk"
         mkdir -p "$WORK_DIR"
 
-        echo "Source: Codeberg experimental release (manager-ci)"
+        echo "Source: Codeberg experimental release (manager-ci), with SukiSU mirror fallback"
         echo "Resolving latest manager-ci release metadata: ${RELEASE_API}"
-        curl --silent --show-error --fail --location --retry 3 --retry-delay 2 \
+        if ! curl --silent --show-error --fail --location --retry 2 --retry-delay 2 \
           -H "Accept: application/json" \
           -H "User-Agent: OP-SukiSU-Kernel-Builder" \
-          "$RELEASE_API" --output "$API_JSON"
+          "$RELEASE_API" --output "$API_JSON"; then
+          echo "::warning::Codeberg manager-ci API unavailable (including HTTP 404); trying confirmed SukiSU mirror"
+          RELEASE_API="$MIRROR_RELEASE_API"
+          curl --silent --show-error --fail --location --retry 3 --retry-delay 2 \
+            -H "Accept: application/json" \
+            -H "User-Agent: OP-SukiSU-Kernel-Builder" \
+            "$RELEASE_API" --output "$API_JSON"
+        fi
 
         # Select the ARM64 APK asset from the tagged release. If the release
         # publishes only one APK, use it; if it publishes multiple APKs and
@@ -2584,8 +2592,13 @@ runs:
 
         url = selected["browser_download_url"]
         name = selected["name"]
-        if not url.startswith("https://codeberg.org/"):
-            raise SystemExit("Unexpected non-Codeberg asset URL: " + url)
+        allowed_prefixes = (
+            "https://codeberg.org/",
+            "https://git.nya.shirkneko.top:20003/",
+            "http://git.nya.shirkneko.top:20003/",
+        )
+        if not url.startswith(allowed_prefixes):
+            raise SystemExit("Unexpected asset URL from SukiSU release source: " + url)
         with open(url_path, "w", encoding="utf-8") as f:
             f.write(url)
         with open(name_path, "w", encoding="utf-8") as f:
@@ -2602,7 +2615,7 @@ runs:
           "$APK_URL" --output "$APK_PATH"
 
         if [ ! -s "$APK_PATH" ] || ! file "$APK_PATH" | grep -qi 'Zip archive\|Android package'; then
-          echo "::error::The Codeberg experimental release asset is not a valid APK file"
+          echo "::error::The SukiSU experimental release asset is not a valid APK file"
           file "$APK_PATH" || true
           exit 1
         fi
