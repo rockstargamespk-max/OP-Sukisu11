@@ -140,6 +140,34 @@ if n:
 elif 'ksu_lsm_hook_target_matches(current_origin, target)' not in s:
     raise SystemExit(f'Cannot locate SukiSU target comparison in {p}; refusing unrelated changes')
 
+# Allow a deliberate no-target hook to replace the first provider in an LSM
+# hook head. This is required for setprocattr on Android 14/6.1 LTO builds:
+# the registered SELinux function can be an LTO clone whose address/name does
+# not match the kallsyms symbol, even though SELinux is the first provider.
+missing_target_guard = re.compile(
+    r'(?ms)^\s*if\s*\(\s*!target_name\s*\)\s*\{.*?'
+    r'goto\s+out_unlock\s*;\s*\}\s*'
+)
+s2, removed_guard = missing_target_guard.subn('', s, count=1)
+if removed_guard:
+    s = s2
+
+resolver_call = re.compile(
+    r'if\s*\(\s*!target\s*\)\s*\n?\s*'
+    r'target\s*=\s*ksu_resolve_symbol_for_functable_hook\s*'
+    r'\(\s*target_name\s*\)\s*;'
+)
+s2, resolver_count = resolver_call.subn(
+    'if (!target && target_name)\n        target = ksu_resolve_symbol_for_functable_hook(target_name);',
+    s, count=1)
+if resolver_count:
+    s = s2
+elif 'if (!target && target_name)' not in s:
+    raise SystemExit(f'Cannot make LSM symbol resolution optional in {p}')
+
+if 'if (!target) {' not in s or 'first entry of head' not in s:
+    raise SystemExit(f'LSM hook has no safe first-entry fallback for targetless hooks in {p}')
+
 p.write_text(s)
 PY
 }
@@ -488,6 +516,52 @@ PYCHECK
 }
 
 restore_pristine_selinux_hide_implementation "$COMMON_KERNEL_FOLDER/drivers/kernelsu/feature/selinux_hide.c"
+
+# Do not resolve selinux_setprocattr by kallsyms on Android 14/6.1 LTO.
+# The actual LSM slot may hold an LTO clone whose address differs from the
+# kallsyms symbol. The setprocattr hook head is provided by SELinux alone on
+# these kernels, so take its first slot and save that displaced function as
+# the original callback (same strategy as the upstream LSM-hook fix).
+repair_selinux_setprocattr_slot() {
+  local root="$1"
+  python3 - "$root/drivers/kernelsu/feature/selinux_hide.c" <<'PYSET'
+from pathlib import Path
+import re, sys
+p = Path(sys.argv[1])
+s = p.read_text()
+name = "selinux_setprocattr_hook"
+# Find the existing macro initializer and retain its replacement callback.
+pattern = re.compile(
+    r'(?ms)(?P<prefix>^[ \t]*(?:static[ \t]+)?struct[ \t]+ksu_lsm_hook[ \t]+'
+    + name + r'[ \t]*=[ \t]*)KSU_LSM_HOOK_INIT[ \t]*\((?P<args>.*?)\)[ \t]*;'
+)
+m = pattern.search(s)
+if m:
+    args = [x.strip() for x in m.group('args').split(',')]
+    if len(args) != 4 or args[0] != 'setprocattr':
+        raise SystemExit(f"::error::Unexpected {name} initializer in {p}: {m.group('args')}")
+    replacement = args[2]
+    block = (m.group('prefix') + "{\n"
+             + '\t.head_name = "setprocattr",\n'
+             + '\t.head_offset = offsetof(KSU_LSM_HOOK_HEADS_TYPE, setprocattr),\n'
+             + '\t.hook_offset = offsetof(struct security_hook_list, hook.setprocattr),\n'
+             + f'\t.replacement = (void *){replacement},\n'
+             + "};")
+    s = s[:m.start()] + block + s[m.end():]
+elif not re.search(r'(?m)^\s*static\s+struct\s+ksu_lsm_hook\s+' + name + r'\s*=\s*\{', s):
+    raise SystemExit(f"::error::Cannot locate {name} initializer in {p}")
+
+# The designated initializer intentionally leaves target_name/original unset.
+block = re.search(r'(?ms)^\s*(?:static\s+)?struct\s+ksu_lsm_hook\s+' + name + r'\s*=\s*\{(.*?)\};', s)
+if not block or '.head_name = "setprocattr"' not in block.group(1) or '.replacement' not in block.group(1):
+    raise SystemExit(f"::error::Targetless setprocattr hook initializer validation failed in {p}")
+if '"selinux_setprocattr"' in block.group(1):
+    raise SystemExit(f"::error::Symbol-based setprocattr target remains in {p}")
+p.write_text(s)
+print(f"Configured {name} to take the SELinux setprocattr LSM slot directly")
+PYSET
+}
+repair_selinux_setprocattr_slot "$COMMON_KERNEL_FOLDER"
 repair_missing_policy_context_helper "$COMMON_KERNEL_FOLDER"
 repair_selinux_hide_linkage "$COMMON_KERNEL_FOLDER"
 repair_selinux_hide_late_hooks() {
@@ -739,6 +813,22 @@ PYFINAL
 grep -qE '^[[:space:]]*extern[[:space:]]+struct[[:space:]]+selinux_policy[[:space:]]*\*[[:space:]]*backup_sepolicy[[:space:]]*;' "$COMMON_SEPOLICY_H"
 grep -qE '^[[:space:]]*struct[[:space:]]+selinux_policy[[:space:]]*\*[[:space:]]*backup_sepolicy[[:space:]]*;' "$COMMON_RULES"
 grep -q 'ksu_lsm_hook_target_matches(current_origin, target)' "$COMMON_LSM"
+grep -q 'if (!target && target_name)' "$COMMON_LSM"
+grep -q 'first entry of head' "$COMMON_LSM"
+python3 - "$COMMON_HIDE" <<'PYLSMFINAL'
+from pathlib import Path
+import re, sys
+s = Path(sys.argv[1]).read_text()
+m = re.search(r'(?ms)^\s*(?:static\s+)?struct\s+ksu_lsm_hook\s+selinux_setprocattr_hook\s*=\s*\{(.*?)\};', s)
+if not m:
+    raise SystemExit("::error::Targetless selinux_setprocattr_hook initializer is missing")
+body = m.group(1)
+for required in ('.head_name = "setprocattr"', '.head_offset = offsetof(KSU_LSM_HOOK_HEADS_TYPE, setprocattr)', '.hook_offset = offsetof(struct security_hook_list, hook.setprocattr)', '.replacement'):
+    if required not in body:
+        raise SystemExit("::error::Targetless setprocattr initializer missing: " + required)
+if 'target_name' in body or 'selinux_setprocattr' in body:
+    raise SystemExit("::error::setprocattr hook still relies on symbol-name resolution")
+PYLSMFINAL
 
 echo "SukiSU SELinux-hide API is internally consistent"
 echo "  backup_sepolicy: declaration + definition verified"
